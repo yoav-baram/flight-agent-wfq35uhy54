@@ -1,13 +1,13 @@
 {
   "history": {},
   "lastNotified": {
-    "digest::0stops": 1201.87,
-    "digest::1stops": 675.77,
-    "digest::2stops": 979.47
+    "digest::0stops": 1093.17,
+    "digest::1stops": 902.57,
+    "digest::2stops": 951.17
   },
   "lastNotifiedAt": {
-    "digest::0stops": 1796404013651,
-    "digest::1stops": 1796404013651,
-    "digest::2stops": 1796404013651
+    "digest::0stops": 1796850937887,
+    "digest::1stops": 1796850937887,
+    "digest::2stops": 1796850937887
   }
 }
