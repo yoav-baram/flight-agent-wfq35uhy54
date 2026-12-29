@@ -102,9 +102,10 @@ server.registerTool(
   }
 );
 
-serveStdio(() => server).catch((error) => {
-  console.error("Flight MCP server crashed:", error);
-  process.exit(1);
+serveStdio(() => server, {
+  onerror: (error) => {
+    console.error("Flight MCP server error:", error);
+  },
 });
 
 console.error("Flight MCP server running");

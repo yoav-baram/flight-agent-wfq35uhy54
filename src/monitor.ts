@@ -13,6 +13,11 @@ import {
   type AlertConfig,
 } from "./alertConfig.js";
 
+import {
+  getActiveLastPrice,
+  getOfferThreshold,
+} from "./alertRules.js";
+
 import { PriceHistoryStore } from "./priceHistoryStore.js";
 
 import {
@@ -34,11 +39,10 @@ import {
  * or below the 20th percentile of the last 90 days of observed
  * prices - see priceHistoryStore.ts. A fixed "must beat the
  * all-time low forever" rule would eventually stop alerting at all
- * if prices drift upward structurally over time.
+ * if prices drift upward structurally over time. For the same
+ * reason, a past alert only blocks same-or-higher prices for a week
+ * - see alertRules.ts.
  */
-
-const DIRECT_THRESHOLD_USD = 1300;
-const CONNECTING_THRESHOLD_USD = 1000;
 
 const BASELINE_PERCENTILE = 20;
 const MIN_SAMPLES_FOR_PERCENTILE = 8;
@@ -74,28 +78,6 @@ function getPollIntervalMs(): number {
       : DEFAULT_POLL_MINUTES;
 
   return minutes * 60 * 1000;
-}
-
-function isDirect(offer: FlightOffer): boolean {
-  return (
-    !offer.returnLegUnknown &&
-    offer.slices.every(
-      (slice) => slice.stops === 0
-    )
-  );
-}
-
-function getOfferThreshold(
-  offer: FlightOffer,
-  alert: AlertConfig
-): number {
-  if (alert.thresholdUsd !== undefined) {
-    return alert.thresholdUsd;
-  }
-
-  return isDirect(offer)
-    ? DIRECT_THRESHOLD_USD
-    : CONNECTING_THRESHOLD_USD;
 }
 
 function getTotalStops(
@@ -350,8 +332,11 @@ async function checkAlert(
     return;
   }
 
-  const lastNotified =
-    store.getLastNotifiedPrice(key);
+  const lastNotified = getActiveLastPrice(
+    store.getLastNotifiedPrice(key),
+    store.getLastNotifiedAt(key),
+    Date.now()
+  );
 
   const isBootstrap =
     percentile === undefined &&
@@ -389,7 +374,7 @@ async function checkAlert(
 
   try {
     await sendNtfyNotification(
-      `Price drop: ` +
+      `${lastNotified !== undefined ? "Price drop" : "Good price"}: ` +
         `${alert.origin} -> ` +
         `${alert.destination} - ` +
         `$${currentPrice.toFixed(2)}`,
@@ -414,7 +399,7 @@ async function checkAlert(
     );
 
     console.error(
-      `[monitor] PRICE DROP! ` +
+      `[monitor] Alert sent: ` +
         `${alert.origin}->${alert.destination}: ` +
         `$${currentPrice.toFixed(2)}` +
         `${

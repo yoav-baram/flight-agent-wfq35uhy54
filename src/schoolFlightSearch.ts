@@ -1,5 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
 import {
+  NoFlightDataError,
   RateLimitedError,
   searchFlights,
   type FlightOffer,
@@ -68,6 +69,13 @@ function addDays(dateString: string, days: number): string {
  */
 const LONG_WINDOW_THRESHOLD_DAYS = 20;
 
+/*
+ * Windows this short (Feb/April recess: 9 days) only fit a couple of
+ * trips, so every departure day is searched. Skipping days there
+ * would leave just one departure date.
+ */
+const SHORT_WINDOW_THRESHOLD_DAYS = 10;
+
 const LONG_WINDOW_DEPARTURE_STRIDE_DAYS = 7;
 const LONG_WINDOW_TRIP_LENGTHS = [20, 25, 30];
 
@@ -134,7 +142,7 @@ function sampleCombinations(
   return combinations;
 }
 
-function getDateCombinations(
+export function getDateCombinations(
   startDate: string,
   endDate: string
 ): Array<{
@@ -149,7 +157,8 @@ function getDateCombinations(
 
   /*
    * Short breaks (Dec/Feb/April recess): sample every other
-   * departure day with two trip lengths, rather than every single
+   * departure day (every day in the very short ones) with two trip
+   * lengths, rather than every single
    * day x [5,7,9] - an exhaustive sweep would mean thousands of
    * scraped requests against Google Flights, a much higher risk of
    * getting rate-limited or blocked. This still covers each window
@@ -177,15 +186,32 @@ function getDateCombinations(
     );
   }
 
-  const combinations = sampleCombinations(dates, end, 2, [7, 9]);
+  const stride =
+    dates.length <= SHORT_WINDOW_THRESHOLD_DAYS ? 1 : 2;
 
-  combinations.push({
-    departureDate: startDate,
-    returnDate: endDate,
-  });
+  const combinations = sampleCombinations(
+    dates,
+    end,
+    stride,
+    [7, 9]
+  );
+
+  const wholeWindowIncluded = combinations.some(
+    (combination) =>
+      combination.departureDate === startDate &&
+      combination.returnDate === endDate
+  );
+
+  if (!wholeWindowIncluded) {
+    combinations.push({
+      departureDate: startDate,
+      returnDate: endDate,
+    });
+  }
 
   return combinations;
 }
+
 export async function searchSchoolVacationFlights(
   input: SchoolVacationFlightSearch
 ): Promise<VacationFlightResult[]> {
@@ -208,6 +234,7 @@ export async function searchSchoolVacationFlights(
 
   let totalCombinations = 0;
   let failedCombinations = 0;
+  let emptyCombinations = 0;
 
   for (const schoolBreak of eligibleBreaks) {
     const combinations = getDateCombinations(
@@ -222,7 +249,8 @@ export async function searchSchoolVacationFlights(
     const allOffers: FlightOffer[] = [];
 
     for (const combination of combinations) {
-      console.log(
+      /* stderr, not stdout: the MCP server's stdout is its protocol channel. */
+      console.error(
         `[vacation-search] ${schoolBreak.name}: ` +
           `${combination.departureDate} -> ${combination.returnDate}`
       );
@@ -248,6 +276,16 @@ export async function searchSchoolVacationFlights(
          */
         if (error instanceof RateLimitedError) {
           throw error;
+        }
+
+        /*
+         * Expected for some date pairs, so not logged one by one -
+         * but counted, because getting it for EVERY pair is not.
+         */
+        if (error instanceof NoFlightDataError) {
+          emptyCombinations++;
+          await delay(500);
+          continue;
         }
 
         failedCombinations++;
@@ -322,20 +360,23 @@ export async function searchSchoolVacationFlights(
   }
 
   /*
-   * If every single combination search failed, that's a fully
-   * broken/blocked scraper - not "no flights exist". Without this,
-   * the caller sees the same empty `results` either way and logs
-   * an identical "no flights found" message for both cases, with
-   * no way to notice the monitor has effectively stopped working.
+   * If every single combination search failed or came back without
+   * flight data, that's a fully broken/blocked scraper - not "no
+   * flights exist". Without this, the caller sees the same empty
+   * `results` either way and logs an identical "no flights found"
+   * message for both cases, with no way to notice the monitor has
+   * effectively stopped working.
    */
   if (
     totalCombinations > 0 &&
-    failedCombinations === totalCombinations
+    failedCombinations + emptyCombinations === totalCombinations
   ) {
     throw new Error(
-      `All ${totalCombinations} flight searches failed for ` +
-        `${input.origin} -> ${input.destination} - no network, or ` +
-        `Google is refusing requests; not just empty results.`
+      `None of the ${totalCombinations} flight searches for ` +
+        `${input.origin} -> ${input.destination} returned any flights ` +
+        `(${emptyCombinations} pages without flight data, ` +
+        `${failedCombinations} errors) - Google is probably ` +
+        `withholding results, or there is no network.`
     );
   }
 
