@@ -9,22 +9,14 @@ import { buildTfs } from "./tfs.js";
  * URL (booking flows are session-based), so this is the honest
  * ceiling for "click through and book".
  *
- * maxOutboundStops narrows the page to outbound flights with at
- * most that many stops (0 = nonstop only), so a "cheapest nonstop"
- * link lands on nonstop flights instead of a mixed list.
- *
  * The encoded filter is URL-encoded: standard base64 can contain
  * '+', which a URL parser would silently turn into a space and
  * corrupt the link.
  */
 export function getBookingUrl(
-  input: SearchFlightsInput,
-  maxOutboundStops?: number
+  input: SearchFlightsInput
 ): string {
-  const encoded = buildTfs(
-    input,
-    maxOutboundStops
-  ).toBase64();
+  const encoded = buildTfs(input).toBase64();
 
   return (
     "https://www.google.com/travel/flights?tfs=" +

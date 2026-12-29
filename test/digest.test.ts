@@ -23,8 +23,6 @@ const POLICY: DigestPolicy = {
   refreshAfterMs: 7 * DAY,
 };
 
-const SEARCH = { adults: 1, cabinClass: "economy" } as const;
-
 const decide = (
   found: Candidate[],
   lastSent: Record<string, LastSent>
@@ -45,7 +43,7 @@ test("a drop in a break that isn't the cheapest is sent and shown", () => {
   assert.equal(decision.send, true);
   assert.equal(decision.reason, "Spring Recess 1 stop down $600");
 
-  const digest = formatDigest(pickBestByStops(found), decision.changes, SEARCH);
+  const digest = formatDigest(pickBestByStops(found), decision.changes, 1);
 
   assert.match(digest.message, /1 STOP: \$675/);
   assert.match(digest.message, /Spring Recess · 1 stop: \$900 \(was \$1,500\)/);
@@ -67,7 +65,7 @@ test("a small unreported change is not recorded as reported", () => {
   const cheaperWinter = candidate("Winter Recess", 1, 600);
   const found = [cheaperWinter, candidate("Spring Recess", 1, 890)];
   const decision = decide(found, sent(675, 900, NOW - DAY));
-  const digest = formatDigest(pickBestByStops(found), decision.changes, SEARCH);
+  const digest = formatDigest(pickBestByStops(found), decision.changes, 1);
 
   assert.deepEqual(digest.shown, [cheaperWinter]);
 });
@@ -86,16 +84,43 @@ test("picks the cheapest origin per break and ignores 3+ stops", () => {
   );
 });
 
+test("shows the route, bags and link, and flags mixed airlines", () => {
+  const mixed = {
+    ...winter,
+    outbound: {
+      ...winter.outbound,
+      airlines: ["TAP Portugal", "Wizz Air"],
+    },
+    mixedAirlines: true,
+  };
+  const digest = formatDigest(pickBestByStops([mixed]), [], 1);
+
+  assert.match(digest.message, /Out: TAP Portugal \+ Wizz Air via WAW, 22h/);
+  assert.match(digest.message, /Back: LOT Polish Airlines via WAW, 17h/);
+  assert.match(digest.message, /Includes cabin bag/);
+  assert.match(digest.message, /may be separate tickets/);
+  assert.equal(digest.click, "https://kiwi.com/u/675");
+
+  const plain = formatDigest(pickBestByStops([winter]), [], 1);
+  assert.doesNotMatch(plain.message, /separate tickets/);
+});
+
 test("the largest possible digest fits in one ntfy message", () => {
+  const long = ["TAP Portugal", "Wizz Air Malta", "Iberia Airlines"];
   const found = ["December Recess", "Winter Recess", "Spring Recess", "Summer Break"]
     .flatMap((name, i) =>
-      [0, 1, 2].map((stops) => ({
-        ...candidate(name, stops, 1000 + i),
-        layovers: stops ? ["12h 45m", "10h 30m"].slice(0, stops) : [],
-      }))
+      [0, 1, 2].map((stops) => {
+        const offer = candidate(name, stops, 1000 + i);
+        return {
+          ...offer,
+          outbound: { ...offer.outbound, airlines: long },
+          inbound: { ...offer.inbound, airlines: long },
+          mixedAirlines: true,
+        };
+      })
     );
   const digest = formatDigest(
-    pickBestByStops(found), decide(found, {}).changes, SEARCH
+    pickBestByStops(found), decide(found, {}).changes, 1
   );
 
   assert.ok(Buffer.byteLength(digest.message) <= 4096);

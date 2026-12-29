@@ -7,7 +7,7 @@ import {
 import { getSchoolBreaks } from "./schoolCalendar.js";
 import { sendNtfyNotification } from "./ntfy.js";
 import { PriceHistoryStore } from "./priceHistoryStore.js";
-import { breaker, RateLimitedError } from "./duffel.js";
+import { KiwiBlockedError, kiwiBreaker } from "./kiwi.js";
 import {
   CATEGORIES,
   formatDigest,
@@ -74,8 +74,9 @@ const RATE_LIMIT_STATE_PATH = path.join(
   "rate-limit-state.json"
 );
 
+/* Named after the source: prices from another one aren't comparable. */
 function digestKey(trackedAs: string): string {
-  return `digest::${trackedAs}`;
+  return `kiwi::${trackedAs}`;
 }
 
 /*
@@ -115,11 +116,11 @@ async function runCheck(): Promise<void> {
    * Still backing off from an earlier block, which was already
    * reported as a failure when it happened: skip quietly.
    */
-  const blockedUntil = breaker.openUntil();
+  const blockedUntil = kiwiBreaker.openUntil();
 
   if (blockedUntil !== undefined) {
     console.log(
-      `[vacation-monitor] Google blocked an earlier check. Not ` +
+      `[vacation-monitor] Kiwi.com blocked an earlier check. Not ` +
         `searching again until ${new Date(blockedUntil).toISOString()}.`
     );
 
@@ -127,8 +128,7 @@ async function runCheck(): Promise<void> {
   }
 
   const candidates: Candidate[] = [];
-  let originsWithResults = 0;
-  let blocked = false;
+  let originsSearched = 0;
 
   for (const origin of ORIGINS) {
     console.log(
@@ -145,10 +145,10 @@ async function runCheck(): Promise<void> {
 
       const found = candidatesFrom(results);
 
-      if (found.length > 0) {
-        originsWithResults++;
-        candidates.push(...found);
-      } else {
+      originsSearched++;
+      candidates.push(...found);
+
+      if (found.length === 0) {
         console.log(
           `[vacation-monitor] No flights found for ${origin} -> ${DESTINATION}.`
         );
@@ -160,49 +160,38 @@ async function runCheck(): Promise<void> {
       );
 
       /*
-       * Google is refusing us: stop the whole cycle now rather
+       * Kiwi.com is refusing us: stop the whole cycle now rather
        * than try the remaining origins into the same wall. The
        * breaker (rateLimitBreaker.ts) keeps requests off the wire
        * until its backoff expires.
        */
-      if (error instanceof RateLimitedError) {
-        blocked = true;
+      if (error instanceof KiwiBlockedError) {
         break;
       }
     }
 
     /*
-     * Brief pause between origins - each origin is dozens of
+     * Brief pause between origins - each origin is several
      * requests, so don't fire them back to back.
      */
     await delay(2000);
   }
 
   /*
-   * A check cut short by a block, or with nothing at all from any
-   * airport, is a broken monitor, not a quiet market. Throwing makes
-   * a scheduled GitHub run fail, which emails you, instead of
-   * reporting success while doing nothing.
+   * Too few airports searched, or nothing at all from any of them, is
+   * a broken monitor, not a quiet market. Throwing makes a scheduled
+   * GitHub run fail, which emails you, instead of reporting success
+   * while doing nothing.
    */
-  if (blocked && originsWithResults < MIN_ORIGINS_FOR_DIGEST) {
+  if (originsSearched < MIN_ORIGINS_FOR_DIGEST) {
     throw new Error(
-      `Google blocked this check after ${originsWithResults}/${ORIGINS.length} ` +
-        `airports - no digest possible.`
+      `Only ${originsSearched}/${ORIGINS.length} airports could be ` +
+        `searched - too incomplete to call anything "cheapest".`
     );
   }
 
-  if (originsWithResults === 0) {
+  if (candidates.length === 0) {
     throw new Error("No airport returned any flights - the monitor is not working.");
-  }
-
-  if (originsWithResults < MIN_ORIGINS_FOR_DIGEST) {
-    console.log(
-      `[vacation-monitor] Only ${originsWithResults}/${ORIGINS.length} ` +
-        `origins returned results - too incomplete to call anything ` +
-        `"cheapest". No digest this cycle.`
-    );
-
-    return;
   }
 
   const best = pickBestByStops(candidates);
@@ -240,10 +229,7 @@ async function runCheck(): Promise<void> {
     return;
   }
 
-  const digest = formatDigest(best, decision.changes, {
-    adults: ADULTS,
-    cabinClass: CABIN_CLASS,
-  });
+  const digest = formatDigest(best, decision.changes, ADULTS);
 
   if (DRY_RUN) {
     console.log(
@@ -293,7 +279,7 @@ async function main(): Promise<void> {
 
   /* A dry run must not touch the saved state, so it keeps its own. */
   if (!DRY_RUN) {
-    breaker.persistTo(RATE_LIMIT_STATE_PATH);
+    kiwiBreaker.persistTo(RATE_LIMIT_STATE_PATH);
   }
 
   if (RUN_ONCE) {

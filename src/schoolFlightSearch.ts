@@ -1,29 +1,25 @@
 import { setTimeout as delay } from "node:timers/promises";
+import type { CabinClass } from "./duffel.js";
 import {
-  NoFlightDataError,
-  RateLimitedError,
-  searchFlights,
-  type FlightOffer,
-} from "./duffel.js";
-import { getSchoolBreaks } from "./schoolCalendar.js";
+  KiwiBlockedError,
+  searchKiwi,
+  type VacationOffer,
+} from "./kiwi.js";
+import { getSchoolBreaks, type SchoolBreak } from "./schoolCalendar.js";
 import {
   getTripWindowDays,
   isTripWindowLongEnough,
 } from "./tripWindows.js";
-import {
-  formatVacationOffer,
-  type FormattedVacationOffer,
-} from "./vacationFormatter.js";
 
 export interface SchoolVacationFlightSearch {
   origin: string;
   destination: string;
   adults: number;
-  cabinClass: "economy" | "premium_economy" | "business" | "first";
+  cabinClass: CabinClass;
 }
 
 /*
- * Outbound stop counts we report the cheapest flight for.
+ * Stop counts (in either direction) we report the cheapest flight for.
  */
 export const TRACKED_STOP_COUNTS = [0, 1, 2] as const;
 
@@ -35,15 +31,13 @@ export interface VacationFlightResult {
   /*
    * The cheapest offers overall (top 10) - for browsing/ranking.
    */
-  offers: FormattedVacationOffer[];
+  offers: VacationOffer[];
   /*
-   * The cheapest offer for each tracked outbound stop count,
-   * kept separately because nonstops are usually pricier and would
-   * otherwise be cut off by the "cheapest 10" above.
+   * The cheapest offer for each tracked stop count, kept separately
+   * because nonstops are usually pricier and would otherwise be cut
+   * off by the "cheapest 10" above.
    */
-  cheapestByStops: Partial<
-    Record<number, FormattedVacationOffer>
-  >;
+  cheapestByStops: Partial<Record<number, VacationOffer>>;
 }
 
 /*
@@ -54,6 +48,22 @@ export interface VacationFlightResult {
  */
 const LONG_HAUL_FLIGHT_HOURS = 11;
 
+/* In a short break any trip of at least a week that fits will do. */
+const MIN_TRIP_DAYS = 7;
+
+/* Summer break is far longer than a trip: look for 20-40 days in it. */
+const LONG_WINDOW_THRESHOLD_DAYS = 20;
+const LONG_WINDOW_TRIP_DAYS = { min: 20, max: 40 };
+
+export interface TripDates {
+  departureFrom: string;
+  departureTo: string;
+  returnFrom: string;
+  returnTo: string;
+  minTripDays: number;
+  maxTripDays: number;
+}
+
 function addDays(dateString: string, days: number): string {
   const date = new Date(`${dateString}T00:00:00Z`);
   date.setUTCDate(date.getUTCDate() + days);
@@ -61,289 +71,127 @@ function addDays(dateString: string, days: number): string {
 }
 
 /*
- * Above this many days, a window (summer break) is long enough that
- * the short-break sampling strategy below would generate 70-100+
- * searches for a single window - a combinatorial blow-up against an
- * already rate-limit-sensitive scraper, and not even a realistic
- * trip shape (nobody books a 7-9 day trip out of a 10-week break).
+ * The departure and return dates to search for a break, from tomorrow
+ * on - or undefined if the break is too short or (nearly) over.
  */
-const LONG_WINDOW_THRESHOLD_DAYS = 20;
-
-/*
- * Windows this short (Feb/April recess: 9 days) only fit a couple of
- * trips, so every departure day is searched. Skipping days there
- * would leave just one departure date.
- */
-const SHORT_WINDOW_THRESHOLD_DAYS = 10;
-
-const LONG_WINDOW_DEPARTURE_STRIDE_DAYS = 7;
-const LONG_WINDOW_TRIP_LENGTHS = [20, 25, 30];
-
-function listDatesInWindow(
-  startDate: string,
-  endDate: string
-): string[] {
-  const dates: string[] = [];
-
-  const start = new Date(`${startDate}T00:00:00Z`);
-  const end = new Date(`${endDate}T00:00:00Z`);
-
-  for (
-    let date = new Date(start);
-    date <= end;
-    date.setUTCDate(date.getUTCDate() + 1)
-  ) {
-    dates.push(date.toISOString().slice(0, 10));
+export function getTripDates(
+  schoolBreak: SchoolBreak,
+  today: string
+): TripDates | undefined {
+  if (!isTripWindowLongEnough(schoolBreak, LONG_HAUL_FLIGHT_HOURS)) {
+    return undefined;
   }
 
-  return dates;
-}
+  const windowDays = getTripWindowDays(schoolBreak);
 
-function sampleCombinations(
-  dates: string[],
-  end: Date,
-  departureStride: number,
-  tripLengths: number[]
-): Array<{ departureDate: string; returnDate: string }> {
-  const combinations: Array<{
-    departureDate: string;
-    returnDate: string;
-  }> = [];
+  const { min, max } =
+    windowDays > LONG_WINDOW_THRESHOLD_DAYS
+      ? LONG_WINDOW_TRIP_DAYS
+      : { min: MIN_TRIP_DAYS, max: windowDays - 1 };
 
-  for (
-    let i = 0;
-    i < dates.length;
-    i += departureStride
-  ) {
-    const departureDate = dates[i];
+  const tomorrow = addDays(today, 1);
+  const departureFrom =
+    schoolBreak.tripWindowStart > tomorrow
+      ? schoolBreak.tripWindowStart
+      : tomorrow;
+  const departureTo = addDays(schoolBreak.tripWindowEnd, -min);
 
-    for (const tripLength of tripLengths) {
-      const departure = new Date(
-        `${departureDate}T00:00:00Z`
-      );
-
-      const returnDate = new Date(departure);
-
-      returnDate.setUTCDate(
-        returnDate.getUTCDate() + tripLength
-      );
-
-      if (returnDate <= end) {
-        combinations.push({
-          departureDate,
-          returnDate: returnDate
-            .toISOString()
-            .slice(0, 10),
-        });
-      }
-    }
+  if (departureFrom > departureTo) {
+    return undefined;
   }
 
-  return combinations;
-}
-
-export function getDateCombinations(
-  startDate: string,
-  endDate: string
-): Array<{
-  departureDate: string;
-  returnDate: string;
-}> {
-  const dates = listDatesInWindow(startDate, endDate);
-  const end = new Date(`${endDate}T00:00:00Z`);
-
-  const isLongWindow =
-    dates.length > LONG_WINDOW_THRESHOLD_DAYS;
-
-  /*
-   * Short breaks (Dec/Feb/April recess): sample every other
-   * departure day (every day in the very short ones) with two trip
-   * lengths, rather than every single
-   * day x [5,7,9] - an exhaustive sweep would mean thousands of
-   * scraped requests against Google Flights, a much higher risk of
-   * getting rate-limited or blocked. This still covers each window
-   * well at a fraction of the request volume. The whole window is
-   * itself a sensible trip here, so it is always included.
-   *
-   * Summer break: a ~10-week window. Trips of 20-30 days, departing
-   * weekly. The wanted range is 20-40 days, but trips longer than
-   * 30 days come back with nothing readable from a plain request
-   * (checked live across every departure: 20/25/30 all read, 35/40
-   * never do - Google fills those results in with JavaScript, so
-   * they show on google.com but not in the data we can fetch), so
-   * searching them would only waste requests. The whole 66-day
-   * window is skipped for the same reason and because it is far
-   * outside the wanted trip length. Return dates past Google's
-   * ~330-day booking horizon also come back empty until they come
-   * into range; that fills in on its own over time.
-   */
-  if (isLongWindow) {
-    return sampleCombinations(
-      dates,
-      end,
-      LONG_WINDOW_DEPARTURE_STRIDE_DAYS,
-      LONG_WINDOW_TRIP_LENGTHS
-    );
-  }
-
-  const stride =
-    dates.length <= SHORT_WINDOW_THRESHOLD_DAYS ? 1 : 2;
-
-  const combinations = sampleCombinations(
-    dates,
-    end,
-    stride,
-    [7, 9]
-  );
-
-  const wholeWindowIncluded = combinations.some(
-    (combination) =>
-      combination.departureDate === startDate &&
-      combination.returnDate === endDate
-  );
-
-  if (!wholeWindowIncluded) {
-    combinations.push({
-      departureDate: startDate,
-      returnDate: endDate,
-    });
-  }
-
-  return combinations;
+  return {
+    departureFrom,
+    departureTo,
+    returnFrom: addDays(departureFrom, min),
+    returnTo: schoolBreak.tripWindowEnd,
+    minTripDays: min,
+    maxTripDays: max,
+  };
 }
 
 export async function searchSchoolVacationFlights(
   input: SchoolVacationFlightSearch
 ): Promise<VacationFlightResult[]> {
-  const schoolBreaks = getSchoolBreaks();
-
-  if (schoolBreaks.length === 0) {
-    return [];
-  }
-
-  const eligibleBreaks = schoolBreaks.filter((schoolBreak) =>
-    isTripWindowLongEnough(
-      schoolBreak,
-      LONG_HAUL_FLIGHT_HOURS
-    )
-  );
-
   const today = new Date().toISOString().slice(0, 10);
 
   const results: VacationFlightResult[] = [];
 
-  let totalCombinations = 0;
-  let failedCombinations = 0;
-  let emptyCombinations = 0;
+  let searches = 0;
+  let failures = 0;
 
-  for (const schoolBreak of eligibleBreaks) {
-    const combinations = getDateCombinations(
-      schoolBreak.tripWindowStart,
-      schoolBreak.tripWindowEnd
-    ).filter((combination) => combination.departureDate > today);
+  for (const schoolBreak of getSchoolBreaks()) {
+    const dates = getTripDates(schoolBreak, today);
 
-    if (combinations.length === 0) {
+    if (!dates) {
       continue;
     }
 
-    const allOffers: FlightOffer[] = [];
+    const found = new Map<string, VacationOffer>();
 
-    for (const combination of combinations) {
+    /*
+     * One search per stop limit: each returns only the 15 cheapest,
+     * so a single search would rarely include the nonstops. The
+     * limits overlap, hence the de-duplication.
+     */
+    for (const maxStops of TRACKED_STOP_COUNTS) {
       /* stderr, not stdout: the MCP server's stdout is its protocol channel. */
       console.error(
         `[vacation-search] ${schoolBreak.name}: ` +
-          `${combination.departureDate} -> ${combination.returnDate}`
+          `leaving ${dates.departureFrom} to ${dates.departureTo}, ` +
+          `max ${maxStops} stop(s)`
       );
 
-      totalCombinations++;
+      searches++;
 
       try {
-        const offers = await searchFlights({
-          origin: input.origin,
-          destination: input.destination,
-          departureDate: combination.departureDate,
-          returnDate: combination.returnDate,
-          adults: input.adults,
-          cabinClass: input.cabinClass,
+        const offers = await searchKiwi({
+          ...input,
+          ...dates,
+          maxStops,
         });
 
-        allOffers.push(...offers);
+        for (const offer of offers) {
+          const { bookingLink, ...flight } = offer;
+          const key = JSON.stringify(flight);
+
+          if (!found.has(key)) {
+            found.set(key, offer);
+          }
+        }
       } catch (error) {
         /*
          * A real block ends this origin's search immediately - the
-         * remaining combinations would only be more requests into
-         * a service that is refusing us.
+         * remaining searches would only be more requests into a
+         * service that is refusing us.
          */
-        if (error instanceof RateLimitedError) {
+        if (error instanceof KiwiBlockedError) {
           throw error;
         }
 
-        /*
-         * Expected for some date pairs, so not logged one by one -
-         * but counted, because getting it for EVERY pair is not.
-         */
-        if (error instanceof NoFlightDataError) {
-          emptyCombinations++;
-          await delay(500);
-          continue;
-        }
-
-        failedCombinations++;
+        failures++;
 
         console.error(
-          `[vacation-search] Search failed for ` +
-            `${combination.departureDate} -> ${combination.returnDate}: ` +
+          `[vacation-search] Search failed: ` +
             `${error instanceof Error ? error.message : String(error)}`
         );
       }
 
-      // Small gap between requests so we don't hammer Google Flights.
+      // Small gap between requests so we don't hammer Kiwi.com.
       await delay(500);
     }
 
-    const uniqueOffers = new Map<string, FlightOffer>();
-
-    for (const offer of allOffers) {
-      /*
-       * The searched dates are part of the identity: segment
-       * timestamps are often null, so without them the same flight
-       * priced identically on two different date pairs would
-       * collapse into one entry.
-       */
-      const key = JSON.stringify({
-        departureDate: offer.departureDate,
-        returnDate: offer.returnDate,
-        price: offer.totalAmount,
-        currency: offer.totalCurrency,
-        slices: offer.slices.map((slice) =>
-          slice.segments.map((segment) => ({
-            airline: segment.airline,
-            flightNumber: segment.flightNumber,
-            departureTime: segment.departureTime,
-            arrivalTime: segment.arrivalTime,
-          }))
-        ),
-      });
-
-      uniqueOffers.set(key, offer);
-    }
-
-    const sortedOffers = [...uniqueOffers.values()].sort(
-      (a, b) =>
-        Number(a.totalAmount) - Number(b.totalAmount)
+    const offers = [...found.values()].sort(
+      (a, b) => a.priceAmount - b.priceAmount
     );
 
-    const cheapestByStops: Partial<
-      Record<number, FormattedVacationOffer>
-    > = {};
+    const cheapestByStops: Partial<Record<number, VacationOffer>> = {};
 
     for (const stops of TRACKED_STOP_COUNTS) {
-      const cheapest = sortedOffers.find(
-        (offer) => (offer.slices[0]?.stops ?? 0) === stops
-      );
+      const cheapest = offers.find((offer) => offer.stops === stops);
 
       if (cheapest) {
-        cheapestByStops[stops] = formatVacationOffer(cheapest);
+        cheapestByStops[stops] = cheapest;
       }
     }
 
@@ -352,31 +200,26 @@ export async function searchSchoolVacationFlights(
       windowStart: schoolBreak.tripWindowStart,
       windowEnd: schoolBreak.tripWindowEnd,
       days: getTripWindowDays(schoolBreak),
-      offers: sortedOffers
-        .slice(0, 10)
-        .map(formatVacationOffer),
+      offers: offers.slice(0, 10),
       cheapestByStops,
     });
   }
 
-  /*
-   * If every single combination search failed or came back without
-   * flight data, that's a fully broken/blocked scraper - not "no
-   * flights exist". Without this, the caller sees the same empty
-   * `results` either way and logs an identical "no flights found"
-   * message for both cases, with no way to notice the monitor has
-   * effectively stopped working.
-   */
-  if (
-    totalCombinations > 0 &&
-    failedCombinations + emptyCombinations === totalCombinations
-  ) {
+  if (searches === 0) {
     throw new Error(
-      `None of the ${totalCombinations} flight searches for ` +
-        `${input.origin} -> ${input.destination} returned any flights ` +
-        `(${emptyCombinations} pages without flight data, ` +
-        `${failedCombinations} errors) - Google is probably ` +
-        `withholding results, or there is no network.`
+      "No upcoming school breaks left to search - add the next school " +
+        "year's dates to src/schoolCalendar.ts."
+    );
+  }
+
+  /*
+   * If every search failed, that's a broken source or no network -
+   * not "no flights exist", and callers must be able to tell.
+   */
+  if (failures === searches) {
+    throw new Error(
+      `All ${searches} flight searches failed for ` +
+        `${input.origin} -> ${input.destination}.`
     );
   }
 

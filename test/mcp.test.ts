@@ -4,7 +4,7 @@ import { createInterface } from "node:readline";
 import { test } from "node:test";
 
 test("the MCP server starts and keeps stdout to protocol messages", { timeout: 30_000 }, async () => {
-  /* Preloaded into the server so its searches never reach Google. */
+  /* Preloaded into the server so its searches never reach Kiwi.com. */
   const offline =
     `data:text/javascript,globalThis.fetch=async()=>new Response("offline",{status:429})`;
 
@@ -46,7 +46,7 @@ test("the MCP server starts and keeps stdout to protocol messages", { timeout: 3
 
     assert.equal(replies[0].result.serverInfo.name, "flight-price-tracker");
     assert.equal(replies[1].result.isError, true);
-    assert.match(replies[1].result.content[0].text, /rate-limited/);
+    assert.match(replies[1].result.content[0].text, /refusing requests/);
   } finally {
     server.kill();
   }

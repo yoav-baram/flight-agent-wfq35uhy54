@@ -67,12 +67,50 @@ export function itinerary(airports: string[], priceUsd: number): unknown[] {
   return [info, [null, summary.toString("base64")]];
 }
 
+/* Shaped like a real mcp.kiwi.com reply (2026-12-29), unused fields left out. */
+export function kiwiItinerary(
+  price: number,
+  outbound: string[],
+  inbound: string[],
+  { depart = "2027-02-13", back = "2027-02-20" } = {}
+) {
+  /* Segments are written "JFK-FRA DE": from, to, airline code. */
+  const leg = (date: string, segments: string[]) => ({
+    departureTime: `${date}T22:35:00`,
+    durationSeconds: 79_800,
+    stops: segments.length - 1,
+    segments: segments.map((segment) => {
+      const [from, to, carrier] = segment.split(/[- ]/);
+      return { from, to, carrier, carrierName: `Airline ${carrier}` };
+    }),
+  });
+
+  return {
+    price,
+    bookingUrl: `https://kiwi.com/u/${price}`,
+    baggage: { personalItem: 1, cabinBag: 1, checkedBag: 0 },
+    outbound: leg(depart, outbound),
+    inbound: leg(back, inbound),
+  };
+}
+
+export function kiwiReply(itineraries: unknown[], extra: object = {}): string {
+  const result = {
+    isError: false,
+    content: [],
+    structuredContent: { currency: "USD", error: null, itineraries, ...extra },
+  };
+  return `event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: 1, result })}\n\n`;
+}
+
 export function candidate(
   vacation: string,
   stops: number,
   priceAmount: number,
   origin = "EWR"
 ): Candidate {
+  const layovers = ["WAW", "FCO", "LIS"].slice(0, stops);
+
   return {
     vacation,
     stops,
@@ -83,8 +121,18 @@ export function candidate(
     returnDate: "2027-04-25",
     currency: "USD",
     price: `USD ${priceAmount}`,
-    layovers: [],
-    bookingLink: "",
-    returnLegUnknown: true,
+    outbound: {
+      route: [origin, ...layovers, "TLV"],
+      airlines: ["LOT Polish Airlines"],
+      durationHours: 22,
+    },
+    inbound: {
+      route: ["TLV", ...layovers, origin],
+      airlines: ["LOT Polish Airlines"],
+      durationHours: 17,
+    },
+    mixedAirlines: false,
+    bags: { cabinBag: 1, checkedBag: 0 },
+    bookingLink: `https://kiwi.com/u/${priceAmount}`,
   };
 }

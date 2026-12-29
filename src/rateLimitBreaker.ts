@@ -71,7 +71,7 @@ export class RateLimitBreaker {
     return this.blockedUntil;
   }
 
-  /* Google answered with real flights: the next block starts over at 30 min. */
+  /* A search worked: the next block starts over at 30 min. */
   reset(): void {
     if (this.consecutiveBlocks === 0) {
       return;
