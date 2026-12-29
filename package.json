@@ -6,8 +6,9 @@
   "scripts": {
     "start": "tsx --env-file=.env src/index.ts",
     "monitor": "tsx --env-file=.env src/monitor.ts",
-    "test": "echo \"Error: no test specified\" && exit 1",
-    "vacation-monitor": "tsx --env-file=.env src/vacationMonitor.ts"
+    "test": "node --import tsx --test test/*.test.ts",
+    "vacation-monitor": "tsx --env-file=.env src/vacationMonitor.ts",
+    "typecheck": "tsc"
   },
   "keywords": [],
   "author": "",
@@ -19,5 +20,9 @@
     "playwright": "^1.63.0",
     "tsx": "^4.23.13",
     "zod": "^4.6.5"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "typescript": "^5.9.3"
   }
 }

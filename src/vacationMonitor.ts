@@ -4,15 +4,18 @@ import {
   searchSchoolVacationFlights,
   type VacationFlightResult,
 } from "./schoolFlightSearch.js";
+import { getSchoolBreaks } from "./schoolCalendar.js";
 import { sendNtfyNotification } from "./ntfy.js";
 import { PriceHistoryStore } from "./priceHistoryStore.js";
-import { RateLimitedError } from "./duffel.js";
+import { KiwiBlockedError, kiwiBreaker } from "./kiwi.js";
 import {
   CATEGORIES,
   formatDigest,
   formatMoney,
   pickBestByStops,
+  pickCheapestPerBreak,
   shouldSendDigest,
+  trackingKey,
   type Candidate,
   type DigestPolicy,
   type LastSent,
@@ -60,26 +63,38 @@ const MIN_ORIGINS_FOR_DIGEST = 3;
  * persistent disk (the GitHub runner) point this at a folder that is
  * saved between runs; locally it defaults to ./data.
  */
+const STATE_DIR = process.env.STATE_DIR ?? "./data";
+
 const store = new PriceHistoryStore(
-  path.join(
-    process.env.STATE_DIR ?? "./data",
-    "vacation-digest-state.json"
-  )
+  path.join(STATE_DIR, "vacation-digest-state.json")
 );
 
-function digestKey(stops: number): string {
-  return `digest::${stops}stops`;
+const RATE_LIMIT_STATE_PATH = path.join(
+  STATE_DIR,
+  "rate-limit-state.json"
+);
+
+/* Named after the source: prices from another one aren't comparable. */
+function digestKey(trackedAs: string): string {
+  return `kiwi::${trackedAs}`;
 }
 
-function readLastSent(): Partial<Record<number, LastSent>> {
-  const lastSent: Partial<Record<number, LastSent>> = {};
+/*
+ * Every break, not just the ones found this cycle: the cooldown has
+ * to see the last digest even if it was about other breaks.
+ */
+function readLastSent(): Record<string, LastSent> {
+  const lastSent: Record<string, LastSent> = {};
 
-  for (const { stops } of CATEGORIES) {
-    const price = store.getLastNotifiedPrice(digestKey(stops));
-    const at = store.getLastNotifiedAt(digestKey(stops));
+  for (const { name } of getSchoolBreaks()) {
+    for (const { stops } of CATEGORIES) {
+      const key = trackingKey({ vacation: name, stops });
+      const price = store.getLastNotifiedPrice(digestKey(key));
+      const at = store.getLastNotifiedAt(digestKey(key));
 
-    if (price !== undefined && at !== undefined) {
-      lastSent[stops] = { price, at };
+      if (price !== undefined && at !== undefined) {
+        lastSent[key] = { price, at };
+      }
     }
   }
 
@@ -97,8 +112,23 @@ function candidatesFrom(
 }
 
 async function runCheck(): Promise<void> {
+  /*
+   * Still backing off from an earlier block, which was already
+   * reported as a failure when it happened: skip quietly.
+   */
+  const blockedUntil = kiwiBreaker.openUntil();
+
+  if (blockedUntil !== undefined) {
+    console.log(
+      `[vacation-monitor] Kiwi.com blocked an earlier check. Not ` +
+        `searching again until ${new Date(blockedUntil).toISOString()}.`
+    );
+
+    return;
+  }
+
   const candidates: Candidate[] = [];
-  let originsWithResults = 0;
+  let originsSearched = 0;
 
   for (const origin of ORIGINS) {
     console.log(
@@ -115,10 +145,10 @@ async function runCheck(): Promise<void> {
 
       const found = candidatesFrom(results);
 
-      if (found.length > 0) {
-        originsWithResults++;
-        candidates.push(...found);
-      } else {
+      originsSearched++;
+      candidates.push(...found);
+
+      if (found.length === 0) {
         console.log(
           `[vacation-monitor] No flights found for ${origin} -> ${DESTINATION}.`
         );
@@ -130,43 +160,42 @@ async function runCheck(): Promise<void> {
       );
 
       /*
-       * Google is refusing us: stop the whole cycle now rather
+       * Kiwi.com is refusing us: stop the whole cycle now rather
        * than try the remaining origins into the same wall. The
-       * breaker in duffel.ts keeps requests off the wire until
-       * its backoff expires.
+       * breaker (rateLimitBreaker.ts) keeps requests off the wire
+       * until its backoff expires.
        */
-      if (error instanceof RateLimitedError) {
+      if (error instanceof KiwiBlockedError) {
         break;
       }
     }
 
     /*
-     * Brief pause between origins - each origin is dozens of
+     * Brief pause between origins - each origin is several
      * requests, so don't fire them back to back.
      */
     await delay(2000);
   }
 
   /*
-   * Nothing at all from any airport is a broken monitor, not a quiet
-   * market. Throwing makes a scheduled GitHub run fail, which emails
-   * you, instead of reporting success while doing nothing.
+   * Too few airports searched, or nothing at all from any of them, is
+   * a broken monitor, not a quiet market. Throwing makes a scheduled
+   * GitHub run fail, which emails you, instead of reporting success
+   * while doing nothing.
    */
-  if (originsWithResults === 0) {
+  if (originsSearched < MIN_ORIGINS_FOR_DIGEST) {
+    throw new Error(
+      `Only ${originsSearched}/${ORIGINS.length} airports could be ` +
+        `searched - too incomplete to call anything "cheapest".`
+    );
+  }
+
+  if (candidates.length === 0) {
     throw new Error("No airport returned any flights - the monitor is not working.");
   }
 
-  if (originsWithResults < MIN_ORIGINS_FOR_DIGEST) {
-    console.log(
-      `[vacation-monitor] Only ${originsWithResults}/${ORIGINS.length} ` +
-        `origins returned results - too incomplete to call anything ` +
-        `"cheapest". No digest this cycle.`
-    );
-
-    return;
-  }
-
   const best = pickBestByStops(candidates);
+  const perBreak = pickCheapestPerBreak(candidates);
 
   for (const { stops, label } of CATEGORIES) {
     const candidate = best[stops];
@@ -184,7 +213,7 @@ async function runCheck(): Promise<void> {
   const now = Date.now();
 
   const decision = shouldSendDigest(
-    best,
+    perBreak,
     readLastSent(),
     now,
     DIGEST_POLICY
@@ -200,10 +229,7 @@ async function runCheck(): Promise<void> {
     return;
   }
 
-  const digest = formatDigest(best, {
-    adults: ADULTS,
-    cabinClass: CABIN_CLASS,
-  });
+  const digest = formatDigest(best, decision.changes, ADULTS);
 
   if (DRY_RUN) {
     console.log(
@@ -226,18 +252,15 @@ async function runCheck(): Promise<void> {
   /*
    * Only record what was sent AFTER the notification succeeded, so
    * a failed send is retried next cycle instead of being silently
-   * treated as delivered.
+   * treated as delivered. Prices the message didn't show keep their
+   * old baseline for the same reason.
    */
-  for (const { stops } of CATEGORIES) {
-    const candidate = best[stops];
-
-    if (candidate) {
-      store.setLastNotifiedPrice(
-        digestKey(stops),
-        candidate.priceAmount,
-        now
-      );
-    }
+  for (const candidate of digest.shown) {
+    store.setLastNotifiedPrice(
+      digestKey(trackingKey(candidate)),
+      candidate.priceAmount,
+      now
+    );
   }
 }
 
@@ -252,6 +275,11 @@ async function main(): Promise<void> {
       "NTFY_TOPIC is not set (add it to .env locally, or as a " +
         "repository secret on GitHub)."
     );
+  }
+
+  /* A dry run must not touch the saved state, so it keeps its own. */
+  if (!DRY_RUN) {
+    kiwiBreaker.persistTo(RATE_LIMIT_STATE_PATH);
   }
 
   if (RUN_ONCE) {

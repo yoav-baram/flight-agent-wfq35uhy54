@@ -58,7 +58,7 @@ server.registerTool(
   "search_school_vacations",
   {
     description:
-      "Search round-trip flights during eligible Newton Public Schools vacation windows. Automatically determines flight duration, applies the trip-length rule, searches multiple date combinations, and returns the five cheapest options with prices, stops, layovers, and Google Flights booking links.",
+      "Search round-trip flights during eligible Newton Public Schools vacation windows. Automatically determines flight duration, applies the trip-length rule, searches every date combination that fits, and returns the five cheapest options from Kiwi.com with prices, stops, routes, airlines, and booking links. Prices are totals for all adults; mixedAirlines means a direction combines airlines and may be on separate tickets.",
     inputSchema: z.object({
       origin: z.string(),
       destination: z.string(),
@@ -102,9 +102,10 @@ server.registerTool(
   }
 );
 
-serveStdio(() => server).catch((error) => {
-  console.error("Flight MCP server crashed:", error);
-  process.exit(1);
+serveStdio(() => server, {
+  onerror: (error) => {
+    console.error("Flight MCP server error:", error);
+  },
 });
 
 console.error("Flight MCP server running");

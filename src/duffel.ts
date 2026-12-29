@@ -1,6 +1,11 @@
 import { getFlightsFromFilter } from "google-flights-ts";
 
 import { getBookingUrl } from "./bookingLink.js";
+import {
+  fillMissingFlightList,
+  isBotCheckPage,
+} from "./googlePage.js";
+import { RateLimitBreaker } from "./rateLimitBreaker.js";
 import { buildTfs } from "./tfs.js";
 
 export type CabinClass =
@@ -88,7 +93,8 @@ export class DuffelApiError extends Error {
 }
 
 /*
- * Google is actively refusing us (HTTP 429 / "unusual traffic" page).
+ * Google is actively refusing us (HTTP 429, "unusual traffic" page
+ * or bot check).
  * Distinct from an ordinary failed search so callers can stop
  * instead of retrying dozens more requests into the same wall.
  */
@@ -100,30 +106,52 @@ export class RateLimitedError extends DuffelApiError {
 }
 
 /*
- * Circuit breaker: after a real block, send NO requests for a
- * while - 30 minutes, doubling on each consecutive block up to 6
- * hours - rather than keep probing. Continuing to hammer a service
- * that is refusing you only prolongs the block.
+ * The response was fine but had no flight data in it. Google does this
+ * both for trips it fills in with JavaScript and when it is quietly
+ * withholding results, and the two look identical - so this must
+ * never be reported as "there are no flights".
  */
-const BREAKER_BASE_MS = 30 * 60 * 1000;
-const BREAKER_MAX_MS = 6 * 60 * 60 * 1000;
+export class NoFlightDataError extends DuffelApiError {
+  constructor() {
+    super(
+      "Google returned a page without any flight data - it may have " +
+        "none for this trip, or may be withholding it."
+    );
+    this.name = "NoFlightDataError";
+  }
+}
 
-let blockedUntil = 0;
-let consecutiveBlocks = 0;
+/* Shared by every search in this process - see rateLimitBreaker.ts. */
+export const breaker = new RateLimitBreaker();
 
-function tripBreaker(): void {
-  consecutiveBlocks++;
+const BOT_CHECK_MESSAGE = "bot check page";
 
-  const backoff = Math.min(
-    BREAKER_BASE_MS * 2 ** (consecutiveBlocks - 1),
-    BREAKER_MAX_MS
-  );
+/*
+ * Handed to google-flights-ts as its fetch, so a response can be
+ * checked and repaired before the library decodes it.
+ */
+async function fetchResultsPage(
+  url: string,
+  init?: RequestInit
+): Promise<Response> {
+  const response = await fetch(url, init);
 
-  blockedUntil = Date.now() + backoff;
+  if (response.status !== 200) {
+    return response;
+  }
+
+  const html = await response.text();
+
+  if (isBotCheckPage(html)) {
+    throw new Error(BOT_CHECK_MESSAGE);
+  }
+
+  return new Response(fillMissingFlightList(html));
 }
 
 function isRateLimitMessage(message: string): boolean {
   return (
+    message === BOT_CHECK_MESSAGE ||
     /^429\b/.test(message) ||
     /unusual traffic|\/sorry\//i.test(message)
   );
@@ -135,7 +163,8 @@ function isRateLimitMessage(message: string): boolean {
  * date pairs whose results Google fills in with JavaScript instead
  * of embedding them in the page (confirmed: Google's own page shows
  * results for such a pair while the plain response carries null
- * sections) - i.e. "nothing readable here", not a failure or a block.
+ * sections), and also what it sends when quietly withholding results
+ * - see NoFlightDataError.
  */
 function isNoReadableResults(message: string): boolean {
   return (
@@ -596,7 +625,9 @@ export async function searchFlights(
     );
   }
 
-  if (Date.now() < blockedUntil) {
+  const blockedUntil = breaker.openUntil();
+
+  if (blockedUntil !== undefined) {
     throw new RateLimitedError(
       `Google rate-limited us; not sending requests until ` +
         `${new Date(blockedUntil).toISOString()}.`
@@ -619,14 +650,15 @@ export async function searchFlights(
    * time, and a local-browser fallback of our own never recovered a
    * single request either (488 of 488 failed in an overnight run) -
    * it only doubled the traffic on every failure. So there is no
-   * fallback: when Google refuses us, we back off (see the breaker
-   * above) instead of escalating.
+   * fallback: when Google refuses us, we back off (see
+   * rateLimitBreaker.ts) instead of escalating.
    */
   try {
     result = await getFlightsFromFilter(tfs, {
       currency: input.currency,
       mode: "common",
       data_source: "js",
+      fetchFn: fetchResultsPage,
     });
   } catch (error) {
     const message =
@@ -635,17 +667,17 @@ export async function searchFlights(
         : String(error);
 
     if (isRateLimitMessage(message)) {
-      tripBreaker();
+      const resumeAt = breaker.trip();
 
       throw new RateLimitedError(
         `Google rate-limited us (backing off until ` +
-          `${new Date(blockedUntil).toISOString()}): ` +
+          `${new Date(resumeAt).toISOString()}): ` +
           message.slice(0, 120)
       );
     }
 
     if (isNoReadableResults(message)) {
-      return [];
+      throw new NoFlightDataError();
     }
 
     throw new DuffelApiError(
@@ -653,10 +685,8 @@ export async function searchFlights(
     );
   }
 
-  consecutiveBlocks = 0;
-
   if (!result) {
-    return [];
+    throw new NoFlightDataError();
   }
 
   const decoded =
@@ -682,6 +712,10 @@ export async function searchFlights(
       ): offer is FlightOffer =>
         offer !== null
     );
+
+  if (offers.length > 0) {
+    breaker.reset();
+  }
 
   /*
    * Cheapest first. Deliberately NOT truncated here: nonstop

@@ -1,8 +1,8 @@
 import type { VacationFlightResult } from "./schoolFlightSearch.js";
-import type { FormattedVacationOffer } from "./vacationFormatter.js";
+import type { VacationOffer } from "./kiwi.js";
 
 export interface RankedVacationFlight
-  extends FormattedVacationOffer {
+  extends VacationOffer {
   vacation: string;
   windowStart: string;
   windowEnd: string;
