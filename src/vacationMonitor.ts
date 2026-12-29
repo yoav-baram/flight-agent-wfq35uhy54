@@ -147,6 +147,15 @@ async function runCheck(): Promise<void> {
     await delay(2000);
   }
 
+  /*
+   * Nothing at all from any airport is a broken monitor, not a quiet
+   * market. Throwing makes a scheduled GitHub run fail, which emails
+   * you, instead of reporting success while doing nothing.
+   */
+  if (originsWithResults === 0) {
+    throw new Error("No airport returned any flights - the monitor is not working.");
+  }
+
   if (originsWithResults < MIN_ORIGINS_FOR_DIGEST) {
     console.log(
       `[vacation-monitor] Only ${originsWithResults}/${ORIGINS.length} ` +

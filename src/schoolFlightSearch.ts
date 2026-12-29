@@ -46,45 +46,12 @@ export interface VacationFlightResult {
 }
 
 /*
- * Only the OUTBOUND leg (slices[0]) - this is meant to be a
- * representative ONE-WAY duration for window-eligibility checks.
- * Summing every slice double-counts whenever the decoder manages
- * to resolve both legs (outbound + return), making the same route
- * compute a wildly different duration purely by decoder luck.
+ * Flight length used for the minimum-window rule (tripWindows.ts).
+ * Deliberately a constant: measuring it took a live search on the
+ * first calendar break, and once that trip passed, the failed probe
+ * silently stopped every other search.
  */
-function getFlightDurationHours(offer: FlightOffer): number {
-  let totalMinutes = 0;
-
-  const outbound = offer.slices[0];
-
-  if (!outbound) {
-    return 0;
-  }
-
-  for (const segment of outbound.segments) {
-    /*
-     * new Date(null) silently resolves to the 1970 epoch rather
-     * than an invalid date, so a missing timestamp here would
-     * otherwise poison the total with a huge bogus offset.
-     */
-    if (!segment.departureTime || !segment.arrivalTime) {
-      continue;
-    }
-
-    const departure = new Date(segment.departureTime);
-    const arrival = new Date(segment.arrivalTime);
-
-    const minutes =
-      (arrival.getTime() - departure.getTime()) /
-      (1000 * 60);
-
-    if (Number.isFinite(minutes) && minutes > 0) {
-      totalMinutes += minutes;
-    }
-  }
-
-  return totalMinutes / 60;
-}
+const LONG_HAUL_FLIGHT_HOURS = 11;
 
 function addDays(dateString: string, days: number): string {
   const date = new Date(`${dateString}T00:00:00Z`);
@@ -228,41 +195,14 @@ export async function searchSchoolVacationFlights(
     return [];
   }
 
-  const firstBreak = schoolBreaks[0];
-
-  console.log(
-    `[vacation-search] Determining route duration using ${firstBreak.name}...`
-  );
-
-  const initialOffers = await searchFlights({
-    origin: input.origin,
-    destination: input.destination,
-    departureDate: firstBreak.tripWindowStart,
-    returnDate: firstBreak.tripWindowEnd,
-    adults: input.adults,
-    cabinClass: input.cabinClass,
-  });
-
-  if (initialOffers.length === 0) {
-    throw new Error(
-      `No flights found for ${input.origin} -> ${input.destination}.`
-    );
-  }
-
-  const flightDurationHours =
-    getFlightDurationHours(initialOffers[0]);
-
-  console.log(
-    `[vacation-search] Representative flight duration: ` +
-      `${flightDurationHours.toFixed(1)} hours`
-  );
-
   const eligibleBreaks = schoolBreaks.filter((schoolBreak) =>
     isTripWindowLongEnough(
       schoolBreak,
-      flightDurationHours
+      LONG_HAUL_FLIGHT_HOURS
     )
   );
+
+  const today = new Date().toISOString().slice(0, 10);
 
   const results: VacationFlightResult[] = [];
 
@@ -270,10 +210,14 @@ export async function searchSchoolVacationFlights(
   let failedCombinations = 0;
 
   for (const schoolBreak of eligibleBreaks) {
-   const combinations = getDateCombinations(
-  schoolBreak.tripWindowStart,
-  schoolBreak.tripWindowEnd
-);
+    const combinations = getDateCombinations(
+      schoolBreak.tripWindowStart,
+      schoolBreak.tripWindowEnd
+    ).filter((combination) => combination.departureDate > today);
+
+    if (combinations.length === 0) {
+      continue;
+    }
 
     const allOffers: FlightOffer[] = [];
 
