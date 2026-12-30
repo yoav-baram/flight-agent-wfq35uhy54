@@ -16,10 +16,8 @@ import { buildTfs } from "./tfs.js";
 export function getBookingUrl(
   input: SearchFlightsInput
 ): string {
-  const encoded = buildTfs(input).toBase64();
-
   return (
     "https://www.google.com/travel/flights?tfs=" +
-    encodeURIComponent(encoded)
+    encodeURIComponent(buildTfs(input))
   );
 }

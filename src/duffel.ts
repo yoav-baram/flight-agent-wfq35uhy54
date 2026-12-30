@@ -1,9 +1,9 @@
-import { getFlightsFromFilter } from "google-flights-ts";
-
 import { getBookingUrl } from "./bookingLink.js";
 import {
-  fillMissingFlightList,
   isBotCheckPage,
+  readItineraries,
+  type GoogleFlight,
+  type GoogleItinerary,
 } from "./googlePage.js";
 import { RateLimitBreaker } from "./rateLimitBreaker.js";
 import { buildTfs } from "./tfs.js";
@@ -24,8 +24,7 @@ export interface SearchFlightsInput {
   /*
    * ISO 4217 currency code (e.g. "EUR"). Google Flights can price
    * the same route differently by currency/point-of-sale - this
-   * lets a caller compare. Defaults to the library's own default
-   * (USD) when omitted.
+   * lets a caller compare. Google chooses when omitted.
    */
   currency?: string;
 }
@@ -66,10 +65,9 @@ export interface FlightOffer {
   bookingUrl: string;
   slices: FlightSlice[];
   /*
-   * google-flights-ts's decoder only ever reads the outbound leg's
-   * raw itinerary data for a round trip - the return leg's flight
-   * details are frequently never decoded at all, even though the
-   * total PRICE above is still the correct full round-trip fare.
+   * Google's page only describes the outbound leg of a round trip,
+   * even though the total PRICE above is the correct full round-trip
+   * fare.
    * True whenever a round-trip search came back with fewer than 2
    * slices. Every consumer of `slices` for stop-count/direct-vs-
    * connecting classification should treat this as "unverified",
@@ -126,27 +124,53 @@ export const breaker = new RateLimitBreaker();
 
 const BOT_CHECK_MESSAGE = "bot check page";
 
+/* What a browser that hasn't answered Google's cookie banner sends. */
+const REQUEST_HEADERS = {
+  "User-Agent":
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+    "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+  Accept:
+    "text/html,application/xhtml+xml,application/xml;q=0.9," +
+    "image/avif,image/webp,*/*;q=0.8",
+  "Accept-Language": "en-US,en;q=0.5",
+  Cookie:
+    "CONSENT=PENDING+987; " +
+    "SOCS=CAESHAgBEhJnd3NfMjAyMzA4MTAtMF9SQzIaAmRlIAEaBgiAo_CmBg",
+};
+
 /*
- * Handed to google-flights-ts as its fetch, so a response can be
- * checked and repaired before the library decodes it.
+ * A plain request with no fallback. Retrying through a local browser
+ * never recovered a single refused request (488 of 488 failed in an
+ * overnight run) - it only doubled the traffic on every failure. So
+ * when Google refuses us, we back off (see rateLimitBreaker.ts)
+ * instead of escalating.
  */
 async function fetchResultsPage(
-  url: string,
-  init?: RequestInit
-): Promise<Response> {
-  const response = await fetch(url, init);
+  input: SearchFlightsInput
+): Promise<string> {
+  const query = new URLSearchParams({
+    tfs: buildTfs(input),
+    hl: "en",
+    tfu: "EgQIABABIgA",
+    curr: input.currency ?? "",
+  });
 
-  if (response.status !== 200) {
-    return response;
-  }
+  const response = await fetch(
+    `https://www.google.com/travel/flights?${query}`,
+    { headers: REQUEST_HEADERS }
+  );
 
   const html = await response.text();
+
+  if (response.status !== 200) {
+    throw new Error(`${response.status} Result: ${html}`);
+  }
 
   if (isBotCheckPage(html)) {
     throw new Error(BOT_CHECK_MESSAGE);
   }
 
-  return new Response(fillMissingFlightList(html));
+  return html;
 }
 
 function isRateLimitMessage(message: string): boolean {
@@ -155,76 +179,6 @@ function isRateLimitMessage(message: string): boolean {
     /^429\b/.test(message) ||
     /unusual traffic|\/sorry\//i.test(message)
   );
-}
-
-/*
- * The library's decoder throws these when the response has no
- * flight data in the shape it expects. That is what happens for
- * date pairs whose results Google fills in with JavaScript instead
- * of embedding them in the page (confirmed: Google's own page shows
- * results for such a pair while the plain response carries null
- * sections), and also what it sends when quietly withholding results
- * - see NoFlightDataError.
- */
-function isNoReadableResults(message: string): boolean {
-  return (
-    message.startsWith("Found non-list type") ||
-    /Index \d+ out of range when decoding/.test(message)
-  );
-}
-
-interface GoogleFlight {
-  airline?: string;
-  airline_name?: string;
-  flight_number?: string;
-  operator?: string;
-
-  departure_airport?: string;
-  arrival_airport?: string;
-
-  departure_date?: [number, number, number];
-  arrival_date?: [number, number, number];
-
-  departure_time?: [number, number];
-  arrival_time?: [number, number];
-
-  travel_time?: number;
-}
-
-interface GoogleLayover {
-  minutes?: number;
-  departure_airport?: string;
-}
-
-interface GoogleItinerary {
-  airline_code?: string;
-  airline_names?: string[];
-
-  flights?: GoogleFlight[];
-
-  layovers?: GoogleLayover[];
-
-  travel_time?: number;
-
-  departure_airport?: string;
-  arrival_airport?: string;
-
-  departure_date?: [number, number, number];
-  arrival_date?: [number, number, number];
-
-  departure_time?: [number, number];
-  arrival_time?: [number, number];
-
-  itinerary_summary?: {
-    flights?: string;
-    price?: number;
-    currency?: string;
-  };
-}
-
-interface GoogleDecodedResult {
-  best?: GoogleItinerary[];
-  other?: GoogleItinerary[];
 }
 
 function formatDuration(minutes: number): string {
@@ -286,59 +240,56 @@ function mapSegment(
 ): FlightSegment {
   return {
     airline:
-      flight.airline_name ??
+      flight.airlineName ??
       flight.airline ??
       null,
 
     flightNumber:
-      flight.flight_number ?? null,
+      flight.flightNumber ?? null,
 
     departureAirport:
-      flight.departure_airport ?? null,
+      flight.departureAirport ?? null,
 
     departureTime:
       formatDateTime(
-        flight.departure_date,
-        flight.departure_time
+        flight.departureDate,
+        flight.departureTime
       ),
 
     arrivalAirport:
-      flight.arrival_airport ?? null,
+      flight.arrivalAirport ?? null,
 
     arrivalTime:
       formatDateTime(
-        flight.arrival_date,
-        flight.arrival_time
+        flight.arrivalDate,
+        flight.arrivalTime
       ),
 
     duration:
-      typeof flight.travel_time === "number"
-        ? formatDuration(flight.travel_time)
+      typeof flight.minutes === "number"
+        ? formatDuration(flight.minutes)
         : null,
   };
 }
 
 function calculateSliceDuration(
   flights: GoogleFlight[],
-  layovers: GoogleLayover[]
+  layoverMinutes: GoogleItinerary["layoverMinutes"]
 ): string {
   let totalMinutes = 0;
 
   for (const flight of flights) {
     if (
-      typeof flight.travel_time === "number" &&
-      Number.isFinite(flight.travel_time)
+      typeof flight.minutes === "number" &&
+      Number.isFinite(flight.minutes)
     ) {
-      totalMinutes += flight.travel_time;
+      totalMinutes += flight.minutes;
     }
   }
 
-  for (const layover of layovers) {
-    if (
-      typeof layover.minutes === "number" &&
-      Number.isFinite(layover.minutes)
-    ) {
-      totalMinutes += layover.minutes;
+  for (const minutes of layoverMinutes) {
+    if (typeof minutes === "number" && Number.isFinite(minutes)) {
+      totalMinutes += minutes;
     }
   }
 
@@ -347,7 +298,7 @@ function calculateSliceDuration(
 
 function mapSlice(
   flights: GoogleFlight[],
-  layovers: GoogleLayover[]
+  layoverMinutes: GoogleItinerary["layoverMinutes"]
 ): FlightSlice {
   const segments = flights.map(mapSegment);
 
@@ -355,11 +306,8 @@ function mapSlice(
   const lastSegment =
     segments[segments.length - 1];
 
-  const mappedLayovers = layovers.map(
-    (layover) =>
-      typeof layover.minutes === "number"
-        ? formatDuration(layover.minutes)
-        : "unknown"
+  const mappedLayovers = layoverMinutes.map((minutes) =>
+    typeof minutes === "number" ? formatDuration(minutes) : "unknown"
   );
 
   return {
@@ -371,7 +319,7 @@ function mapSlice(
 
     duration: calculateSliceDuration(
       flights,
-      layovers
+      layoverMinutes
     ),
 
     stops: Math.max(flights.length - 1, 0),
@@ -386,12 +334,7 @@ function splitItineraryIntoSlices(
   itinerary: GoogleItinerary,
   input: SearchFlightsInput
 ): FlightSlice[] {
-  const flights = itinerary.flights ?? [];
-  const allLayovers = itinerary.layovers ?? [];
-
-  if (flights.length === 0) {
-    return [];
-  }
+  const { flights, layoverMinutes: allLayovers } = itinerary;
 
   /*
    * One-way search is simple.
@@ -418,7 +361,7 @@ function splitItineraryIntoSlices(
 
   for (let i = 1; i < flights.length; i++) {
     if (
-      flights[i]?.departure_airport ===
+      flights[i]?.departureAirport ===
       input.destination
     ) {
       returnStartIndex = i;
@@ -497,31 +440,12 @@ function makeOffer(
   itinerary: GoogleItinerary,
   index: number,
   input: SearchFlightsInput
-): FlightOffer | null {
-  const summary =
-    itinerary.itinerary_summary;
-
-  if (!summary) {
-    return null;
-  }
-
-  if (
-    typeof summary.price !== "number" ||
-    !Number.isFinite(summary.price) ||
-    summary.price <= 0
-  ) {
-    return null;
-  }
-
+): FlightOffer {
   const slices =
     splitItineraryIntoSlices(
       itinerary,
       input
     );
-
-  if (slices.length === 0) {
-    return null;
-  }
 
   const offerId = [
     "google",
@@ -540,11 +464,9 @@ function makeOffer(
     departureDate: input.departureDate,
     returnDate: input.returnDate,
 
-    totalAmount:
-      summary.price.toFixed(2),
+    totalAmount: itinerary.price.toFixed(2),
 
-    totalCurrency:
-      summary.currency ?? "USD",
+    totalCurrency: itinerary.currency,
 
     /*
      * See bookingLink.ts for why a prefilled search page is the
@@ -616,12 +538,14 @@ export async function searchFlights(
     );
   }
 
+  /* Google Flights sells at most 9 seats at a time. */
   if (
     !Number.isInteger(input.adults) ||
-    input.adults < 1
+    input.adults < 1 ||
+    input.adults > 9
   ) {
     throw new DuffelApiError(
-      "Adults must be at least 1."
+      "Adults must be between 1 and 9."
     );
   }
 
@@ -634,32 +558,10 @@ export async function searchFlights(
     );
   }
 
-  const tfs = buildTfs(input);
+  let itineraries: GoogleItinerary[] | undefined;
 
-  let result: unknown;
-
-  /*
-   * Calling getFlightsFromFilter directly (rather than the
-   * higher-level getFlights) because getFlights does not forward a
-   * `currency` option through to the request at all - confirmed
-   * against this library's own compiled source, not assumed.
-   *
-   * mode: "common" is the plain direct fetch with no fallback. The
-   * library's "fallback" modes route to a public Microsoft
-   * Playwright demo sandbox that now needs a token and fails every
-   * time, and a local-browser fallback of our own never recovered a
-   * single request either (488 of 488 failed in an overnight run) -
-   * it only doubled the traffic on every failure. So there is no
-   * fallback: when Google refuses us, we back off (see
-   * rateLimitBreaker.ts) instead of escalating.
-   */
   try {
-    result = await getFlightsFromFilter(tfs, {
-      currency: input.currency,
-      mode: "common",
-      data_source: "js",
-      fetchFn: fetchResultsPage,
-    });
+    itineraries = readItineraries(await fetchResultsPage(input));
   } catch (error) {
     const message =
       error instanceof Error
@@ -676,42 +578,18 @@ export async function searchFlights(
       );
     }
 
-    if (isNoReadableResults(message)) {
-      throw new NoFlightDataError();
-    }
-
     throw new DuffelApiError(
       `Google Flights search failed: ${message}`
     );
   }
 
-  if (!result) {
+  if (!itineraries) {
     throw new NoFlightDataError();
   }
 
-  const decoded =
-    result as GoogleDecodedResult;
-
-  const itineraries = [
-    ...(decoded.best ?? []),
-    ...(decoded.other ?? []),
-  ];
-
-  const offers = itineraries
-    .map(
-      (itinerary, index) =>
-        makeOffer(
-          itinerary,
-          index,
-          input
-        )
-    )
-    .filter(
-      (
-        offer
-      ): offer is FlightOffer =>
-        offer !== null
-    );
+  const offers = itineraries.map((itinerary, index) =>
+    makeOffer(itinerary, index, input)
+  );
 
   if (offers.length > 0) {
     breaker.reset();
