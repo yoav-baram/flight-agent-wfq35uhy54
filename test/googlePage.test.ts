@@ -7,6 +7,7 @@ import {
   RateLimitedError,
   searchFlights,
 } from "../src/duffel.js";
+import { buildTfs } from "../src/tfs.js";
 import {
   BOT_CHECK_PAGE,
   itinerary,
@@ -68,6 +69,21 @@ test("a page without flight data is an error, not 'no flights'", async () => {
     await assert.rejects(searchFlights(SEARCH), NoFlightDataError);
   }
   assert.equal(breaker.openUntil(), undefined);
+});
+
+test("a layout we can't read is an error, not 'no flights'", async () => {
+  googleAnswers(resultsPage([0, 0, [[["changed"], ["changed"]]]]));
+  await assert.rejects(searchFlights(SEARCH), NoFlightDataError);
+});
+
+test("the search filter matches what google-flights-ts 1.0.0 produced", () => {
+  const { returnDate, ...oneWay } = SEARCH;
+
+  assert.equal(buildTfs(SEARCH), "GhoSCjIwMjctMDItMTNqBRIDQk9TcgUSA1RMVhoaEgoyMDI3LTAyLTIxagUSA1RMVnIFEgNCT1NAAUgBmAEB");
+  assert.equal(
+    buildTfs({ ...oneWay, adults: 2, cabinClass: "business" }),
+    "GhoSCjIwMjctMDItMTNqBRIDQk9TcgUSA1RMVkABQAFIA5gBAg=="
+  );
 });
 
 test("a bot check served as HTTP 200 stops further requests", async () => {

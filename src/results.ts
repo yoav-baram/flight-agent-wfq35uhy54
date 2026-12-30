@@ -1,4 +1,5 @@
 import http from "node:http";
+import type { AddressInfo } from "node:net";
 import { URL } from "node:url";
 import {
   searchFlights,
@@ -152,10 +153,9 @@ function renderOffer(
   index: number
 ): string {
   /*
-   * google-flights-ts's decoder only ever reads the outbound leg's
-   * raw data for a round trip - the return leg's flight details are
-   * never decoded (though the total price it reports IS the correct
-   * full round-trip fare). When that leaves us with only one slice,
+   * Google's page only describes the outbound leg of a round trip
+   * (though the total price it reports IS the correct full
+   * round-trip fare). When that leaves us with only one slice,
    * say so explicitly rather than silently labeling incomplete data
    * as a normal one-way "Outbound".
    */
@@ -700,12 +700,20 @@ const server = http.createServer(
   }
 );
 
+/*
+ * Only for this computer: without an address, Node would let every
+ * device on the network open the page and run searches through it.
+ * Phone alerts don't need it - they link to the booking sites.
+ */
 server.listen(
   PORT,
+  "127.0.0.1",
   () => {
+    const { port } = server.address() as AddressInfo;
+
     console.error(
       `Flight results page running at ` +
-        `http://localhost:${PORT}`
+        `http://localhost:${port} (this computer only)`
     );
   }
 );

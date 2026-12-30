@@ -1,3 +1,5 @@
+import { readFields } from "./protobuf.js";
+
 /*
  * Google serves its bot check ("Verifying your request...") with a
  * normal HTTP 200, so the status code alone can't tell a refusal
@@ -10,60 +12,136 @@ export function isBotCheckPage(html: string): boolean {
   );
 }
 
+export interface GoogleFlight {
+  airline?: string;
+  airlineName?: string;
+  flightNumber?: string;
+
+  departureAirport?: string;
+  arrivalAirport?: string;
+
+  /* [year, month, day] and [hour, minute], local to the airport. */
+  departureDate?: [number, number, number];
+  departureTime?: [number, number];
+  arrivalDate?: [number, number, number];
+  arrivalTime?: [number, number];
+
+  minutes?: number;
+}
+
+export interface GoogleItinerary {
+  flights: GoogleFlight[];
+  layoverMinutes: (number | undefined)[];
+  price: number;
+  currency: string;
+}
+
 const FLIGHT_SCRIPT =
   /<script class="ds:1"[^>]*>([\s\S]*?)<\/script>/;
 
-/* Same shape google-flights-ts looks for inside that script. */
 const FLIGHT_DATA = /^.*?\{.*?data:(\[.*\]).*}/;
 
-/* Positions of the "best" and "other" flight lists in the data. */
-const BEST = 2;
-const OTHER = 3;
+/*
+ * Google's data is nested arrays without names; what each position
+ * means is from google-flights-ts (MIT, (c) 2026 wooldox).
+ */
+const BEST_FLIGHTS = 2;
+const OTHER_FLIGHTS = 3;
 
-function hasList(data: unknown[], section: number): boolean {
-  const value = data[section];
-  return Array.isArray(value) && Array.isArray(value[0]);
+/* Google leaves out or nulls whatever it doesn't know. */
+function readFlight(flight: any): GoogleFlight {
+  const at = (index: number) => flight?.[index] ?? undefined;
+  const airline = at(22);
+
+  return {
+    airline: airline?.[0] ?? undefined,
+    airlineName: airline?.[3] ?? undefined,
+    flightNumber: airline?.[1] ?? undefined,
+    departureAirport: at(3),
+    arrivalAirport: at(5),
+    departureDate: at(20),
+    departureTime: at(8),
+    arrivalDate: at(21),
+    arrivalTime: at(10),
+    minutes: at(11),
+  };
+}
+
+/* The price is in the itinerary's second part, as base64 protobuf. */
+function readPrice(
+  encoded: unknown
+): { price: number; currency: string } | undefined {
+  if (typeof encoded !== "string") {
+    return undefined;
+  }
+
+  const total = readFields(Buffer.from(encoded, "base64")).get(3);
+
+  if (!Buffer.isBuffer(total)) {
+    return undefined;
+  }
+
+  const fields = readFields(total);
+  const cents = fields.get(1);
+  const currency = fields.get(3);
+
+  return typeof cents === "number" && cents > 0
+    ? {
+        price: cents / 100,
+        currency: Buffer.isBuffer(currency) ? currency.toString() : "USD",
+      }
+    : undefined;
+}
+
+function readItinerary(item: any): GoogleItinerary | undefined {
+  const flights = item?.[0]?.[2];
+  const price = readPrice(item?.[1]?.[1]);
+
+  if (!Array.isArray(flights) || flights.length === 0 || !price) {
+    return undefined;
+  }
+
+  const layovers = item[0][13];
+
+  return {
+    flights: flights.map(readFlight),
+    layoverMinutes: Array.isArray(layovers)
+      ? layovers.map((layover) => layover?.[0] ?? undefined)
+      : [],
+    ...price,
+  };
 }
 
 /*
- * google-flights-ts throws away the whole response when either the
- * "best" or the "other" list is missing, even if the other one is
- * full of flights. When exactly one is missing, fill it in as an
- * empty list so the flights that ARE there get decoded.
- *
- * Anything else (both present, both missing, not a results page) is
- * returned untouched.
+ * The flights in a results page, or undefined if it has none that can
+ * be read. Google often sends only one of its two lists ("best" and
+ * "other"), which is fine; without either, the page says nothing
+ * about which flights exist.
  */
-export function fillMissingFlightList(html: string): string {
+export function readItineraries(
+  html: string
+): GoogleItinerary[] | undefined {
   const script = FLIGHT_SCRIPT.exec(html)?.[1];
   const json = script && FLIGHT_DATA.exec(script)?.[1];
 
   if (!json) {
-    return html;
+    throw new Error("the page has no results section");
   }
 
-  let data: unknown;
+  const data = JSON.parse(json);
 
-  try {
-    data = JSON.parse(json);
-  } catch {
-    return html;
-  }
-
-  if (
-    !Array.isArray(data) ||
-    hasList(data, BEST) === hasList(data, OTHER)
-  ) {
-    return html;
-  }
-
-  data[hasList(data, BEST) ? OTHER : BEST] = [[]];
-
-  /* "<" is escaped so the JSON can never close the script tag early. */
-  const repaired = JSON.stringify(data).replace(/</g, "\\u003c");
-
-  return (
-    `<script class="ds:1">AF_initDataCallback({key: 'ds:1', ` +
-    `data:${repaired}, sideChannel: {}});</script>`
+  const lists = [data[BEST_FLIGHTS]?.[0], data[OTHER_FLIGHTS]?.[0]].filter(
+    Array.isArray
   );
+
+  const items = lists.flat();
+  const itineraries = items
+    .map(readItinerary)
+    .filter((itinerary) => itinerary !== undefined);
+
+  if (lists.length === 0 || (items.length > 0 && itineraries.length === 0)) {
+    return undefined;
+  }
+
+  return itineraries;
 }

@@ -37,7 +37,7 @@ function varint(value: number): number[] {
   return [...bytes, value];
 }
 
-/* One itinerary in the positions google-flights-ts reads (decoder.js). */
+/* One itinerary in the positions Google puts them (googlePage.ts). */
 export function itinerary(airports: string[], priceUsd: number): unknown[] {
   const flights = airports.slice(1).map((to, i) => {
     const flight: unknown[] = new Array(23).fill(null);
