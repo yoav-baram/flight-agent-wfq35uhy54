@@ -4,28 +4,28 @@
     "digest::0stops": 1088.17,
     "digest::1stops": 675.77,
     "digest::2stops": 951.17,
-    "kiwi::Winter Recess::0stops": 1367,
+    "kiwi::Winter Recess::0stops": 1384,
     "kiwi::Spring Recess::1stops": 802,
     "kiwi::Spring Recess::2stops": 908,
     "kiwi::Winter Recess::1stops": 659,
     "kiwi::Winter Recess::2stops": 864,
     "kiwi::Spring Recess::0stops": 1916,
     "kiwi::Summer Break::0stops": 1452,
-    "kiwi::Summer Break::1stops": 971,
-    "kiwi::Summer Break::2stops": 884
+    "kiwi::Summer Break::1stops": 894,
+    "kiwi::Summer Break::2stops": 883
   },
   "lastNotifiedAt": {
     "digest::0stops": 1796968677213,
     "digest::1stops": 1796968677213,
     "digest::2stops": 1796968677213,
-    "kiwi::Winter Recess::0stops": 1798822018606,
+    "kiwi::Winter Recess::0stops": 1798903536184,
     "kiwi::Spring Recess::1stops": 1798631887332,
     "kiwi::Spring Recess::2stops": 1798822018606,
-    "kiwi::Winter Recess::1stops": 1798822018606,
+    "kiwi::Winter Recess::1stops": 1798903536184,
     "kiwi::Winter Recess::2stops": 1798709545916,
     "kiwi::Spring Recess::0stops": 1798587267698,
     "kiwi::Summer Break::0stops": 1798587267698,
-    "kiwi::Summer Break::1stops": 1798587267698,
-    "kiwi::Summer Break::2stops": 1798787138608
+    "kiwi::Summer Break::1stops": 1798903536184,
+    "kiwi::Summer Break::2stops": 1798903536184
   }
 }
